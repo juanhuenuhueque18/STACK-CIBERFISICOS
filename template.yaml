@@ -1,0 +1,1276 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: |
+  Infraestructura Web Segura para Sistemas Ciberfísicos - EVA 3
+  Incluye: VPC, EC2, S3, ALB, CloudFront, Route 53, IAM, NACLs y Bastion Host
+  Dominio: sistemasciberfisicicos.xyz
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Network Configuration"
+        Parameters:
+          - VPCCidr
+          - PublicSubnet1Cidr
+          - PublicSubnet2Cidr
+          - PrivateSubnetCidr
+          - AvailabilityZone1
+          - AvailabilityZone2
+      - Label:
+          default: "EC2 Configuration"
+        Parameters:
+          - InstanceType
+          - KeyPairName
+      - Label:
+          default: "SSH Access Configuration"
+        Parameters:
+          - SSHAccessCIDR
+      - Label:
+          default: "Storage Configuration"
+        Parameters:
+          - S3BucketName
+      - Label:
+          default: "Domain Configuration"
+        Parameters:
+          - DomainName
+
+# ==================== PARAMETERS ====================
+Parameters:
+  VPCCidr:
+    Type: String
+    Default: '10.0.0.0/16'
+    Description: 'CIDR block for VPC'
+
+  PublicSubnet1Cidr:
+    Type: String
+    Default: '10.0.1.0/24'
+    Description: 'CIDR block for public subnet 1'
+
+  PublicSubnet2Cidr:
+    Type: String
+    Default: '10.0.2.0/24'
+    Description: 'CIDR block for public subnet 2'
+
+  PrivateSubnetCidr:
+    Type: String
+    Default: '10.0.10.0/24'
+    Description: 'CIDR block for private subnet'
+
+  AvailabilityZone1:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: 'First availability zone'
+
+  AvailabilityZone2:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: 'Second availability zone'
+
+  InstanceType:
+    Type: String
+    Default: 't3.micro'
+    AllowedValues:
+      - 't3.micro'
+      - 't3.small'
+      - 't3.medium'
+    Description: 'EC2 instance type'
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: 'Existing EC2 Key Pair name'
+
+  SSHAccessCIDR:
+    Type: String
+    Default: '0.0.0.0/0'
+    Description: 'CIDR allowed for SSH to Bastion Host (use specific IP in production)'
+
+  S3BucketName:
+    Type: String
+    Description: 'Globally unique S3 bucket name for static content'
+    MinLength: 3
+    MaxLength: 63
+
+  DomainName:
+    Type: String
+    Default: 'sistemasciberfisicicos.xyz'
+    Description: 'Domain name (e.g., sistemasciberfisicicos.xyz). Leave empty if you do not have a domain'
+
+# ==================== MAPPINGS ====================
+Mappings:
+  RegionMap:
+    us-east-1:
+      AMI: 'ami-0c02fb55956c7d316'
+    us-east-2:
+      AMI: 'ami-0ea3c35d6fc0e3f06'
+    us-west-1:
+      AMI: 'ami-0d382e80be7ffdaf5'
+    us-west-2:
+      AMI: 'ami-0ceecbb0f30a902a6'
+    eu-west-1:
+      AMI: 'ami-0d71ea30463e0ff8d'
+    sa-east-1:
+      AMI: 'ami-0af6e9042ea5a4e3e'
+
+# ==================== CONDITIONS ====================
+Conditions:
+  HasDomainName: !Not [!Equals [!Ref DomainName, '']]
+
+Resources:
+
+  # ========================================================
+  # SECTION 1: VPC AND NETWORK COMPONENTS
+  # ========================================================
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VPCCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      InstanceTenancy: default
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-VPC'
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: SistemasCiberfisicos
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-IGW'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnet 1 (for ALB and Bastion)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1Cidr
+      AvailabilityZone: !Ref AvailabilityZone1
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Public-Subnet-1'
+        - Key: Type
+          Value: Public
+
+  # Public Subnet 2 (required for ALB - minimum 2 AZs)
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2Cidr
+      AvailabilityZone: !Ref AvailabilityZone2
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Public-Subnet-2'
+        - Key: Type
+          Value: Public
+
+  # Private Subnet (for WordPress EC2)
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnetCidr
+      AvailabilityZone: !Ref AvailabilityZone1
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Private-Subnet'
+        - Key: Type
+          Value: Private
+
+  # Elastic IP for NAT Gateway
+  NATGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-NAT-EIP'
+
+  # NAT Gateway for outbound traffic from private subnet
+  NATGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NATGatewayEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-NAT-Gateway'
+
+  # ========================================================
+  # SECTION 2: ROUTE TABLES
+  # ========================================================
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Public-RT'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: '0.0.0.0/0'
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Private-RT'
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: '0.0.0.0/0'
+      NatGatewayId: !Ref NATGateway
+
+  PrivateSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ========================================================
+  # SECTION 3: NETWORK ACLs
+  # ========================================================
+
+  # NACL for public subnets
+  PublicNACL:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Public-NACL'
+
+  # Public NACL Inbound Rules
+  PublicNACLInboundHTTP:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 80
+        To: 80
+
+  PublicNACLInboundHTTPS:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 443
+        To: 443
+
+  PublicNACLInboundSSH:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 120
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref SSHAccessCIDR
+      PortRange:
+        From: 22
+        To: 22
+
+  PublicNACLInboundEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 140
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 1024
+        To: 65535
+
+  # Public NACL Outbound Rules
+  PublicNACLOutboundHTTP:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 100
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 80
+        To: 80
+
+  PublicNACLOutboundHTTPS:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 110
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 443
+        To: 443
+
+  PublicNACLOutboundEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 120
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 1024
+        To: 65535
+
+  PublicNACLOutboundSSH:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNACL
+      RuleNumber: 130
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: !Ref PrivateSubnetCidr
+      PortRange:
+        From: 22
+        To: 22
+
+  # Public NACL Associations
+  PublicSubnet1NACLAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      NetworkAclId: !Ref PublicNACL
+
+  PublicSubnet2NACLAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      NetworkAclId: !Ref PublicNACL
+
+  # NACL for private subnet
+  PrivateNACL:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Private-NACL'
+
+  # Private NACL Inbound Rules
+  PrivateNACLInboundHTTP:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref VPCCidr
+      PortRange:
+        From: 80
+        To: 80
+
+  PrivateNACLInboundHTTPS:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref VPCCidr
+      PortRange:
+        From: 443
+        To: 443
+
+  PrivateNACLInboundSSH:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 120
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref PublicSubnet1Cidr
+      PortRange:
+        From: 22
+        To: 22
+
+  PrivateNACLInboundEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 140
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 1024
+        To: 65535
+
+  # Private NACL Outbound Rules
+  PrivateNACLOutboundHTTP:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 100
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 80
+        To: 80
+
+  PrivateNACLOutboundHTTPS:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 110
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 443
+        To: 443
+
+  PrivateNACLOutboundEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 120
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: '0.0.0.0/0'
+      PortRange:
+        From: 1024
+        To: 65535
+
+  PrivateSubnetNACLAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      NetworkAclId: !Ref PrivateNACL
+
+  # ========================================================
+  # SECTION 4: SECURITY GROUPS
+  # ========================================================
+
+  # Security Group for Bastion Host
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-Bastion-SG'
+      GroupDescription: 'Security group for Bastion Host - SSH access only'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SSHAccessCIDR
+          Description: 'SSH from admin IP'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref PrivateSubnetCidr
+          Description: 'SSH to private subnet'
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTPS for updates'
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTP for updates'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Bastion-SG'
+
+  # Security Group for Load Balancer
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-ALB-SG'
+      GroupDescription: 'Security group for Application Load Balancer'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTP from Internet'
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTPS from Internet'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref PrivateSubnetCidr
+          Description: 'HTTP to private EC2'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-ALB-SG'
+
+  # Security Group for WordPress EC2
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-EC2-SG'
+      GroupDescription: 'Security group for WordPress EC2 instance'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+          Description: 'HTTP from ALB'
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+          Description: 'SSH from Bastion Host only'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTPS for updates and S3'
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: '0.0.0.0/0'
+          Description: 'HTTP for updates'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-EC2-SG'
+
+  # ========================================================
+  # SECTION 5: IAM (Identity and Access Management)
+  # ========================================================
+
+  # IAM Role for EC2 (S3 access)
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-EC2-Role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: 'ec2.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-EC2-Role'
+
+  # Policy for EC2 to access S3 (least privilege)
+  EC2S3Policy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-EC2-S3-ReadOnly'
+      RoleName: !Ref EC2Role
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'AllowS3ReadAccess'
+            Effect: Allow
+            Action:
+              - 's3:GetObject'
+              - 's3:ListBucket'
+            Resource:
+              - !Sub 'arn:aws:s3:::${S3BucketName}'
+              - !Sub 'arn:aws:s3:::${S3BucketName}/*'
+          - Sid: 'AllowCloudWatchLogs'
+            Effect: Allow
+            Action:
+              - 'logs:CreateLogGroup'
+              - 'logs:CreateLogStream'
+              - 'logs:PutLogEvents'
+            Resource: 'arn:aws:logs:*:*:*'
+
+  # Instance Profile for EC2
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${AWS::StackName}-EC2-Profile'
+      Roles:
+        - !Ref EC2Role
+
+  # IAM Group for project administrators
+  AdminGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-Admins'
+
+  # Admin group policy (least privilege)
+  AdminGroupPolicy:
+    Type: AWS::IAM::GroupPolicy
+    Properties:
+      GroupName: !Ref AdminGroup
+      PolicyName: !Sub '${AWS::StackName}-Admin-Policy'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'EC2LimitedAccess'
+            Effect: Allow
+            Action:
+              - 'ec2:Describe*'
+              - 'ec2:StartInstances'
+              - 'ec2:StopInstances'
+              - 'ec2:RebootInstances'
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/Environment': 'Production'
+          - Sid: 'S3BucketAccess'
+            Effect: Allow
+            Action:
+              - 's3:GetObject'
+              - 's3:PutObject'
+              - 's3:DeleteObject'
+              - 's3:ListBucket'
+            Resource:
+              - !Sub 'arn:aws:s3:::${S3BucketName}'
+              - !Sub 'arn:aws:s3:::${S3BucketName}/*'
+          - Sid: 'CloudFrontReadOnly'
+            Effect: Allow
+            Action:
+              - 'cloudfront:Get*'
+              - 'cloudfront:List*'
+            Resource: '*'
+          - Sid: 'CloudWatchReadOnly'
+            Effect: Allow
+            Action:
+              - 'cloudwatch:Describe*'
+              - 'cloudwatch:Get*'
+              - 'cloudwatch:List*'
+              - 'logs:Get*'
+              - 'logs:Describe*'
+            Resource: '*'
+
+  # IAM Admin User
+  AdminUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${AWS::StackName}-admin-user'
+      Groups:
+        - !Ref AdminGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Admin-User'
+        - Key: Environment
+          Value: Production
+
+  # ========================================================
+  # SECTION 6: S3 (Storage)
+  # ========================================================
+
+  # S3 Log Bucket (with ACLs enabled for CloudFront)
+  S3LogBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${S3BucketName}-logs'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'AES256'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: true
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: 'BucketOwnerPreferred'
+      LifecycleConfiguration:
+        Rules:
+          - Id: 'DeleteOldLogs'
+            Status: Enabled
+            ExpirationInDays: 365
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Logs'
+
+  # S3 Bucket for static content
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'AES256'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: 'Enabled'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref S3LogBucket
+        LogFilePrefix: 's3-access-logs/'
+      LifecycleConfiguration:
+        Rules:
+          - Id: 'MoveOldVersionsToGlacier'
+            Status: Enabled
+            NoncurrentVersionTransitions:
+              - StorageClass: 'GLACIER'
+                TransitionInDays: 90
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Static-Content'
+        - Key: Environment
+          Value: Production
+
+  # Origin Access Control for CloudFront
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-OAC'
+        OriginAccessControlOriginType: 's3'
+        SigningBehavior: 'always'
+        SigningProtocol: 'sigv4'
+
+  # S3 Bucket Policy (only CloudFront and EC2 Role can access)
+  S3BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref S3Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'AllowCloudFrontServicePrincipalReadOnly'
+            Effect: Allow
+            Principal:
+              Service: 'cloudfront.amazonaws.com'
+            Action: 's3:GetObject'
+            Resource: !Sub '${S3Bucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+          - Sid: 'DenyInsecureTransport'
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt S3Bucket.Arn
+              - !Sub '${S3Bucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+          - Sid: 'AllowEC2RoleAccess'
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt EC2Role.Arn
+            Action:
+              - 's3:GetObject'
+              - 's3:ListBucket'
+            Resource:
+              - !GetAtt S3Bucket.Arn
+              - !Sub '${S3Bucket.Arn}/*'
+
+  # ========================================================
+  # SECTION 7: EC2 INSTANCES
+  # ========================================================
+
+  # Bastion Host (in public subnet)
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      InstanceType: 't3.micro'
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: '/dev/xvda'
+          Ebs:
+            VolumeSize: 8
+            VolumeType: 'gp3'
+            DeleteOnTermination: true
+            Encrypted: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          echo "AllowUsers ec2-user" >> /etc/ssh/sshd_config
+          systemctl restart sshd
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Bastion'
+        - Key: Environment
+          Value: Production
+
+  # WordPress EC2 Instance (in private subnet)
+  WordPressInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: NATGateway
+    Properties:
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: '/dev/xvda'
+          Ebs:
+            VolumeSize: 30
+            VolumeType: 'gp3'
+            DeleteOnTermination: true
+            Encrypted: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          
+          # Update system
+          yum update -y
+          
+          # Install Apache and PHP
+          yum install -y httpd
+          amazon-linux-extras install -y php7.4
+          yum install -y php php-mysqlnd php-fpm php-json php-gd php-mbstring
+          
+          # Configure Apache DirectoryIndex
+          sed -i 's/DirectoryIndex index.html/DirectoryIndex index.php index.html/' /etc/httpd/conf/httpd.conf
+          
+          # Create web directory
+          mkdir -p /var/www/html
+          cd /var/www/html
+          
+          # Download WordPress
+          wget -q https://wordpress.org/latest.tar.gz
+          if [ -f latest.tar.gz ]; then
+            tar -zxf latest.tar.gz
+            cp -r wordpress/* .
+            rm -rf wordpress latest.tar.gz
+          fi
+          
+          # Create custom landing page for Sistemas Ciberfisicos
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8" />
+            <title>Proyecto Ciberfísicos</title>
+            <style>
+              body {
+                font-family: Arial, sans-serif;
+                background: #0b1120;
+                color: #e5e7eb;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                height: 100vh;
+                margin: 0;
+              }
+              h1 { color: #38bdf8; }
+              .card {
+                border: 1px solid #1f2937;
+                padding: 24px;
+                border-radius: 12px;
+                background: #020617;
+                max-width: 600px;
+                text-align: center;
+                box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+              }
+              p { margin: 8px 0; }
+              code { background:#111827; padding:2px 4px; border-radius:4px; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Infraestructura Ciberfísica – EVA 3</h1>
+              <p>Dominio: <code>sistemasciberfisicicos.xyz</code></p>
+              <p>Entrega estática servida desde <strong>Amazon S3 + CloudFront</strong>.</p>
+              <p>Certificado SSL en <strong>ACM (us-east-1)</strong> y distribución <strong>CloudFront</strong>.</p>
+              <p>Configurado según los requerimientos del profesor.</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+          
+          # Configure Apache security headers
+          cat > /etc/httpd/conf.d/security.conf << 'EOF'
+          ServerTokens Prod
+          ServerSignature Off
+          TraceEnable Off
+          Header always set X-Content-Type-Options "nosniff"
+          Header always set X-Frame-Options "SAMEORIGIN"
+          Header always set X-XSS-Protection "1; mode=block"
+          EOF
+          
+          # Set permissions
+          chown -R apache:apache /var/www/html
+          chmod -R 755 /var/www/html
+          
+          # Enable and start Apache
+          systemctl enable httpd
+          systemctl start httpd
+          
+          # Success signal
+          echo "Installation completed successfully" > /var/log/user-data-complete.log
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-WordPress'
+        - Key: Environment
+          Value: Production
+
+  # ========================================================
+  # SECTION 8: APPLICATION LOAD BALANCER
+  # ========================================================
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-ALB'
+      Type: 'application'
+      Scheme: 'internet-facing'
+      IpAddressType: 'ipv4'
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+      LoadBalancerAttributes:
+        - Key: 'idle_timeout.timeout_seconds'
+          Value: '60'
+        - Key: 'routing.http.drop_invalid_header_fields.enabled'
+          Value: 'true'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-ALB'
+        - Key: Environment
+          Value: Production
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-TG'
+      Port: 80
+      Protocol: 'HTTP'
+      VpcId: !Ref VPC
+      TargetType: 'instance'
+      Targets:
+        - Id: !Ref WordPressInstance
+          Port: 80
+      HealthCheckEnabled: true
+      HealthCheckProtocol: 'HTTP'
+      HealthCheckPath: '/'
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200,301,302'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-TG'
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: 'HTTP'
+      DefaultActions:
+        - Type: 'forward'
+          TargetGroupArn: !Ref TargetGroup
+
+  # ========================================================
+  # SECTION 9: CLOUDFRONT (CDN)
+  # ========================================================
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: 'CDN for Sistemas Ciberfisicos - sistemasciberfisicicos.xyz'
+        HttpVersion: 'http2and3'
+        PriceClass: 'PriceClass_100'
+        DefaultRootObject: 'index.html'
+        
+        Origins:
+          # S3 Origin for static content
+          - Id: 'S3Origin'
+            DomainName: !GetAtt S3Bucket.RegionalDomainName
+            OriginAccessControlId: !Ref CloudFrontOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          # ALB Origin for dynamic content
+          - Id: 'ALBOrigin'
+            DomainName: !GetAtt ApplicationLoadBalancer.DNSName
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: 'http-only'
+              OriginReadTimeout: 30
+              OriginKeepaliveTimeout: 5
+        
+        # Default behavior (ALB/WordPress)
+        DefaultCacheBehavior:
+          TargetOriginId: 'ALBOrigin'
+          ViewerProtocolPolicy: 'redirect-to-https'
+          AllowedMethods:
+            - 'GET'
+            - 'HEAD'
+            - 'OPTIONS'
+            - 'PUT'
+            - 'POST'
+            - 'PATCH'
+            - 'DELETE'
+          CachedMethods:
+            - 'GET'
+            - 'HEAD'
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad'
+          OriginRequestPolicyId: '216adef6-5c7f-47e4-b989-5492eafa07d3'
+          Compress: true
+        
+        # Cache behaviors for static content
+        CacheBehaviors:
+          - PathPattern: '/static/*'
+            TargetOriginId: 'S3Origin'
+            ViewerProtocolPolicy: 'redirect-to-https'
+            AllowedMethods:
+              - 'GET'
+              - 'HEAD'
+            CachedMethods:
+              - 'GET'
+              - 'HEAD'
+            CachePolicyId: '658327ea-f89d-4fab-a63d-7e88639e58f6'
+            Compress: true
+        
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: 'none'
+        
+        Logging:
+          Bucket: !GetAtt S3LogBucket.DomainName
+          Prefix: 'cloudfront-logs/'
+          IncludeCookies: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-CloudFront'
+        - Key: Environment
+          Value: Production
+
+  # ========================================================
+  # SECTION 10: ROUTE 53 (DNS) - CONDITIONAL
+  # ========================================================
+
+  Route53HostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: HasDomainName
+    Properties:
+      Name: !Ref DomainName
+      HostedZoneConfig:
+        Comment: !Sub 'DNS zone for ${DomainName}'
+
+  Route53RecordMain:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomainName
+    Properties:
+      HostedZoneId: !Ref Route53HostedZone
+      Name: !Ref DomainName
+      Type: 'A'
+      AliasTarget:
+        HostedZoneId: 'Z2FDTNDATAQYW2'
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+        EvaluateTargetHealth: false
+
+  Route53RecordWWW:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomainName
+    Properties:
+      HostedZoneId: !Ref Route53HostedZone
+      Name: !Sub 'www.${DomainName}'
+      Type: 'A'
+      AliasTarget:
+        HostedZoneId: 'Z2FDTNDATAQYW2'
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+        EvaluateTargetHealth: false
+
+  # ========================================================
+  # SECTION 11: CLOUDWATCH (Monitoring)
+  # ========================================================
+
+  EC2LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/ec2/${AWS::StackName}-wordpress'
+      RetentionInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-EC2-Logs'
+
+  CPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-High-CPU'
+      AlarmDescription: 'Alarm when CPU exceeds 80%'
+      MetricName: 'CPUUtilization'
+      Namespace: 'AWS/EC2'
+      Statistic: 'Average'
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: 'GreaterThanThreshold'
+      Dimensions:
+        - Name: 'InstanceId'
+          Value: !Ref WordPressInstance
+
+  UnhealthyHostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-Unhealthy-Hosts'
+      AlarmDescription: 'Alarm when there are unhealthy hosts'
+      MetricName: 'UnHealthyHostCount'
+      Namespace: 'AWS/ApplicationELB'
+      Statistic: 'Average'
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold'
+      Dimensions:
+        - Name: 'TargetGroup'
+          Value: !GetAtt TargetGroup.TargetGroupFullName
+        - Name: 'LoadBalancer'
+          Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+
+# ========================================================
+# OUTPUTS
+# ========================================================
+Outputs:
+  VPCId:
+    Description: 'VPC ID'
+    Value: !Ref VPC
+    Export:
+      Name: !Sub '${AWS::StackName}-VPC-ID'
+
+  PublicSubnet1Id:
+    Description: 'Public Subnet 1 ID'
+    Value: !Ref PublicSubnet1
+
+  PublicSubnet2Id:
+    Description: 'Public Subnet 2 ID'
+    Value: !Ref PublicSubnet2
+
+  PrivateSubnetId:
+    Description: 'Private Subnet ID'
+    Value: !Ref PrivateSubnet
+
+  BastionPublicIP:
+    Description: 'Bastion Host Public IP for SSH'
+    Value: !GetAtt BastionHost.PublicIp
+
+  WordPressInstanceId:
+    Description: 'WordPress EC2 Instance ID'
+    Value: !Ref WordPressInstance
+
+  WordPressPrivateIP:
+    Description: 'WordPress Instance Private IP'
+    Value: !GetAtt WordPressInstance.PrivateIp
+
+  LoadBalancerDNS:
+    Description: 'Application Load Balancer DNS'
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+
+  CloudFrontDomain:
+    Description: 'CloudFront Domain (use this to access the website)'
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFront-Domain'
+
+  CloudFrontURL:
+    Description: 'Website URL via CloudFront'
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+
+  S3BucketName:
+    Description: 'S3 Bucket Name for static content'
+    Value: !Ref S3Bucket
+
+  S3BucketArn:
+    Description: 'S3 Bucket ARN'
+    Value: !GetAtt S3Bucket.Arn
+
+  AdminUserName:
+    Description: 'IAM Admin User created'
+    Value: !Ref AdminUser
+
+  SSHConnectionCommand:
+    Description: 'SSH command to connect (first to Bastion, then to WordPress)'
+    Value: !Sub 'ssh -i ${KeyPairName}.pem ec2-user@${BastionHost.PublicIp}'
+
+  HostedZoneId:
+    Condition: HasDomainName
+    Description: 'Route 53 Hosted Zone ID'
+    Value: !Ref Route53HostedZone
+
+  HostedZoneNameServers:
+    Condition: HasDomainName
+    Description: 'DNS Name Servers (configure at domain registrar)'
+    Value: !Join [', ', !GetAtt Route53HostedZone.NameServers]
+
+  WebsiteURL:
+    Condition: HasDomainName
+    Description: 'Website URL with custom domain'
+    Value: !Sub 'https://${DomainName}'
